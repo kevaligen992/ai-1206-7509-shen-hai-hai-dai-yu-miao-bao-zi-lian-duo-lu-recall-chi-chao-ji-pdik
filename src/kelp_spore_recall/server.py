@@ -22,6 +22,7 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "Available JSON API routes"},
     {"method": "GET", "path": "/api/rules/active", "summary": "Active red-tide quarantine policy and revisions"},
     {"method": "GET", "path": "/api/ledger/entries", "summary": "Hash-chained dispatch/quarantine ledger entries"},
+    {"method": "GET", "path": "/api/roster/entries", "summary": "Pre-quota calibration rosters including version-isolated checkouts"},
     {"method": "POST", "path": "/api/recall/dispatch", "summary": "Intake, multi-recall, quarantine, IPS calibration, and quota allocation"},
     {"method": "POST", "path": "/api/quarantine/screen", "summary": "Standalone red-tide and thermal quarantine screening"},
     {"method": "POST", "path": "/api/rules/publish", "summary": "Optimistic-locked red-tide rule publish"},
@@ -147,6 +148,13 @@ class KelpRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 self._envelope({"records": records, "chain_verification": chain}),
             )
+            return
+
+        if path == "/api/roster/entries":
+            status = query_params.get("status", [None])[0]
+            config_hash = query_params.get("config_hash", [None])[0]
+            result = pipeline.list_calibration_rosters(status=status, config_hash=config_hash)
+            self._send_json(HTTPStatus.OK, self._envelope(result))
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, self._error_envelope("ROUTE_NOT_FOUND", f"unknown GET route: {path}"))

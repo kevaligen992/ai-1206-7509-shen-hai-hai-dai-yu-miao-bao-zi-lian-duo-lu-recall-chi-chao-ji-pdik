@@ -9,6 +9,7 @@
 - `src/kelp_spore_recall/spore_query_intake/`：牧场请求解析、俗称映射与温盐边界校核
 - `src/kelp_spore_recall/kelp_multi_recall/`：三路异构召回与 Z-Score + RRF 尺度不变融合
 - `src/kelp_spore_recall/redtide_quarantine_gate/`：赤潮毒素、超温白化与禁运规则优先级仲裁及缓存
+- `src/kelp_spore_recall/curtain_calibration_roster/`：配额前水文偏差校准清单、孤立撤下/整批挂起范围判定、版本隔离与幂等签发
 - `src/kelp_spore_recall/frond_ips_calibrator/`：曝光位置 IPS 纠偏、平移 Softmax 校准与自由能 OOD 拒识
 - `src/kelp_spore_recall/curtain_quota_mixer/`：最大余额整数苗帘配额分配与容量守恒校验
 - `src/kelp_spore_recall/redtide_rule_hub/`：SQLite WAL `BEGIN IMMEDIATE` 规则发版/回滚及下游缓存失效广播
@@ -66,8 +67,18 @@ curl -s http://127.0.0.1:20009/routes
 - `POST /api/recall/dispatch`：执行请求校核、多路召回、赤潮拦截、IPS 校准与整数配额分配
 - `POST /api/quarantine/screen`：独立执行赤潮毒素与超温禁运规则优先级仲裁
 - `GET /api/ledger/entries`：查询哈希链调度与拦截台账及完整链条校验结果
+- `GET /api/roster/entries`：查询配额前校准清单（含已隔离的旧版清单），支持按 `status`/`config_hash` 过滤
 - `POST /api/ledger/export`：原子临时文件写入并导出台账 JSON 快照
 - `POST /api/eval/metrics`：计算切片级 Recall@k、NDCG@k 与 MRR
+
+## 校准清单语义（`curtain_calibration_roster`）
+
+`POST /api/recall/dispatch` 在赤潮仲裁之后、IPS/OOD 校准与配额分配之前签发校准清单（响应字段 `calibration_roster`）：
+
+- 个别苗帘水温/盐度/水深偏差超阈值：仅撤下该帘（`ISOLATED_REMOVAL`），其余照常进入配额，不拆单照发超差帘；
+- 超差占比达到策略阈值（默认 50%）或整批超差：整批挂起（`BATCH_WIDE_HOLD`），配额强制置零并在 `reason` 写明缘由，禁止拆单照发；
+- 规则发版或回滚后，旧版签出的清单立即变为 `INVALIDATED_VERSION` 并隔离，新请求只按回滚后的活动版本重新签发；
+- 同批参数并发提交或重试：经 SHA-256 批次指纹去重，全进程只生成一份清单且条目不重复（重试响应 `cache_hit=true`）。
 
 ## 设计与规格文档
 

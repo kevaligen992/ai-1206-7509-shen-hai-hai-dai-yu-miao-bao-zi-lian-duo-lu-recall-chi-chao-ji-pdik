@@ -62,3 +62,32 @@ $$S_{\text{fused}}(c) = w_{\text{rrf}} \cdot \frac{\text{RRF}(c)}{\max_j \text{R
 - `EMPTY_RELEVANT_SET`：真值相关集合为空，跳过宏平均分母并计数，杜绝除零。
 - `EMPTY_PREDICTIONS`：预测结果为空且真值非空，记该切片指标为 `0.0` 并单独统计。
 - `ALL_NEGATIVE_BUCKET`：预测集合与相关集合全无交集，独立归类为全负分桶以便定位召回盲区。
+
+## 7. 配额前水文校准清单 (`curtain_calibration_roster`)
+
+校准清单在赤潮仲裁通过后、IPS/OOD 校准与整数配额分配**之前**签发，确保配额确定前每个召回候选都经过水文偏差校核。
+
+### 7.1 单帘水文偏差判定
+
+对每条赤潮放行候选 $c$ 与归一化请求 $q$，计算三项绝对偏差：
+
+$$\Delta_T(c)=|\text{sst}_c(c)-\text{sst}_c(q)|,\quad \Delta_S(c)=|\text{sal}_c(c)-\text{sal}_c(q)|,\quad \Delta_D(c)=|\text{depth}_c(c)-\text{depth}_c(q)|$$
+
+容差阈值随策略版本下发（默认 $\tau_T=2.0\,°\mathrm{C}$、$\tau_S=1.5\,\mathrm{PSU}$、$\tau_D=2.5\,\mathrm{m}$）。任一项超差即标记该帘 `withdrawn=true` 并在 `deviation_reasons` 中逐项写明超差类型、实测偏差与阈值。
+
+### 7.2 异常影响范围与处置
+
+设候选总数为 $N$、超差撤下数为 $W$，偏差占比 $r=W/N$，策略参数 $\rho$ 为普遍偏离阈值（默认 `0.5`）：
+
+- `NONE`（$W=0$）：清单 `ACTIVE`，全部候选进入后续校准与配额；
+- `ISOLATED`（$0<r<\rho$ 且 $W<N$）：清单 `ISOLATED_REMOVAL`，**仅撤下超差苗帘**，其余候选照常配额，不拆单照发超差帘；
+- `BATCH_WIDE`（$r\ge\rho$ 或 $W=N$）：清单 `BATCH_WIDE_HOLD`，**整批挂起、禁止拆单照发**，配额计划强制置零（`allocated_total=0`、`unfulfilled_shortfall=requested_quota`），并在 `reason` 写明超差占比与挂起缘由。
+
+裁决优先级：赤潮全拦截 `ALL_QUARANTINED` > Helmholtz `OOD_REJECTED` > 水文 `BATCH_WIDE_HOLD` > 正常 `DISPATCH_APPROVED`。
+
+### 7.3 版本隔离与幂等签发
+
+- **批次指纹**：对归一化请求参数（不含 `request_id`，使重试与并发同参请求收敛）、候选 `curtain_id` 集合与候选水文快照、容差阈值、`config_hash` 做规范化 JSON 的 SHA-256 摘要。
+- **幂等**：同一指纹在进程内只签发一份清单（双重检查锁），并发提交与重试返回同一 `roster_id`；条目按 `curtain_id` 去重，绝不重复。
+- **版本隔离**：规则发版或回滚触发下游广播，旧版签出的清单立即置 `INVALIDATED_VERSION` 并清除指纹索引（审计记录保留）；回滚后即使策略内容哈希与历史版本相同，新请求也只按回滚后的活动版本重新签发，不重用任何旧清单。
+

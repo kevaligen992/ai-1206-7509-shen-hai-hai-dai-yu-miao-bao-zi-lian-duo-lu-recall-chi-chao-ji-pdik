@@ -35,6 +35,12 @@ def compute_policy_hash(payload: dict[str, Any]) -> str:
         "ips_min_propensity": round(float(payload.get("ips_min_propensity", 0.05)), 6),
         "calibration_temperature": round(float(payload.get("calibration_temperature", 1.25)), 6),
         "ood_energy_cutoff": round(float(payload.get("ood_energy_cutoff", -1.15)), 6),
+        "hydrology_sst_tolerance_c": round(float(payload.get("hydrology_sst_tolerance_c", 2.0)), 6),
+        "hydrology_salinity_tolerance_psu": round(
+            float(payload.get("hydrology_salinity_tolerance_psu", 1.5)), 6
+        ),
+        "hydrology_depth_tolerance_m": round(float(payload.get("hydrology_depth_tolerance_m", 2.5)), 6),
+        "hydrology_batch_wide_ratio": round(float(payload.get("hydrology_batch_wide_ratio", 0.5)), 6),
         "default_rules": sorted(
             payload.get("default_rules", []),
             key=lambda item: (str(item.get("rule_id", "")), int(item.get("priority_tier", 0))),

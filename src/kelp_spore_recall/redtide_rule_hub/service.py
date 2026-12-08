@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from kelp_spore_recall.curtain_calibration_roster.service import CurtainCalibrationRosterService
 from kelp_spore_recall.frond_ips_calibrator.contracts import CalibrationParams
 from kelp_spore_recall.frond_ips_calibrator.service import FrondIpsCalibratorService
 from kelp_spore_recall.kelp_dispatch_log.service import KelpDispatchLogService
@@ -34,6 +36,18 @@ def validate_policy_payload(payload: dict[str, Any]) -> list[QuarantineRule]:
     min_prop = float(payload.get("ips_min_propensity", 0.05))
     if min_prop <= 0.0 or min_prop > 1.0:
         raise ValueError("INVALID_IPS_MIN_PROPENSITY")
+    hydrology_fields = (
+        ("hydrology_sst_tolerance_c", 2.0),
+        ("hydrology_salinity_tolerance_psu", 1.5),
+        ("hydrology_depth_tolerance_m", 2.5),
+    )
+    for field_name, default_value in hydrology_fields:
+        tolerance = float(payload.get(field_name, default_value))
+        if tolerance <= 0.0 or not math.isfinite(tolerance):
+            raise ValueError(f"INVALID_{field_name.upper()}")
+    batch_wide_ratio = float(payload.get("hydrology_batch_wide_ratio", 0.5))
+    if not math.isfinite(batch_wide_ratio) or not 0.0 < batch_wide_ratio <= 1.0:
+        raise ValueError("INVALID_HYDROLOGY_BATCH_WIDE_RATIO")
     raw_rules = payload.get("default_rules", [])
     if not isinstance(raw_rules, list):
         raise ValueError("INVALID_DEFAULT_RULES")
@@ -65,6 +79,7 @@ class RedtideRuleHubService:
         self._quarantine_gate: RedtideQuarantineGateService | None = None
         self._ips_calibrator: FrondIpsCalibratorService | None = None
         self._dispatch_log: KelpDispatchLogService | None = None
+        self._roster_service: CurtainCalibrationRosterService | None = None
 
         initial_payload = seed_policy_payload
         if initial_payload is None and seed_policy_path is not None:
@@ -79,6 +94,10 @@ class RedtideRuleHubService:
                 "ips_min_propensity": 0.05,
                 "calibration_temperature": 1.25,
                 "ood_energy_cutoff": -1.15,
+                "hydrology_sst_tolerance_c": 2.0,
+                "hydrology_salinity_tolerance_psu": 1.5,
+                "hydrology_depth_tolerance_m": 2.5,
+                "hydrology_batch_wide_ratio": 0.5,
                 "default_rules": [],
             }
         validate_policy_payload(initial_payload)
@@ -89,11 +108,13 @@ class RedtideRuleHubService:
         quarantine_gate: RedtideQuarantineGateService | None = None,
         ips_calibrator: FrondIpsCalibratorService | None = None,
         dispatch_log: KelpDispatchLogService | None = None,
+        roster_service: CurtainCalibrationRosterService | None = None,
     ) -> None:
         """Bind downstream caches and sync them immediately to the active config_hash."""
         self._quarantine_gate = quarantine_gate
         self._ips_calibrator = ips_calibrator
         self._dispatch_log = dispatch_log
+        self._roster_service = roster_service
         active_hash = self.active_config_hash()
         self._broadcast_invalidation(active_hash)
 
@@ -105,6 +126,8 @@ class RedtideRuleHubService:
             counts["frond_ips_calibrator"] = self._ips_calibrator.invalidate_cache(new_config_hash)
         if self._dispatch_log is not None:
             counts["kelp_dispatch_log"] = self._dispatch_log.invalidate_cache(new_config_hash)
+        if self._roster_service is not None:
+            counts["curtain_calibration_roster"] = self._roster_service.invalidate_cache(new_config_hash)
         return counts
 
     def active_policy(self) -> dict[str, Any]:

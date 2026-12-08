@@ -8,6 +8,14 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from kelp_spore_recall.curtain_calibration_roster.contracts import (
+    ROSTER_STATUS_BATCH_WIDE_HOLD,
+    ROSTER_STATUS_EMPTY,
+)
+from kelp_spore_recall.curtain_calibration_roster.service import (
+    CurtainCalibrationRosterService,
+    HydrologyThresholds,
+)
 from kelp_spore_recall.curtain_quota_mixer.contracts import QuotaAllocationPlan
 from kelp_spore_recall.curtain_quota_mixer.service import CurtainQuotaMixerService
 from kelp_spore_recall.frond_ips_calibrator.service import FrondIpsCalibratorService
@@ -51,6 +59,7 @@ class KelpSporePipeline:
         self.multi_recall = KelpMultiRecallService(self.catalog)
         self.quarantine_gate = RedtideQuarantineGateService()
         self.ips_calibrator = FrondIpsCalibratorService()
+        self.roster_service = CurtainCalibrationRosterService()
         self.quota_mixer = CurtainQuotaMixerService()
         self.dispatch_log = KelpDispatchLogService(self.store)
         self.rule_hub = RedtideRuleHubService(
@@ -61,6 +70,7 @@ class KelpSporePipeline:
             quarantine_gate=self.quarantine_gate,
             ips_calibrator=self.ips_calibrator,
             dispatch_log=self.dispatch_log,
+            roster_service=self.roster_service,
         )
         self.evaluator = SporeRecallEvalService()
 
@@ -115,6 +125,7 @@ class KelpSporePipeline:
             cand for cand in recall_result.candidates if cand.lot.curtain_id in allowed_set
         ]
 
+        # OOD / IPS quality gate runs first so out-of-distribution batches cannot reach dispatch.
         calibration = self.ips_calibrator.calibrate_candidates(
             query_sst_c=query.sst_c,
             candidates=allowed_candidates,
@@ -122,22 +133,49 @@ class KelpSporePipeline:
             config_hash=cfg_hash,
         )
 
-        if calibration.ood_rejected or not calibration.candidates:
-            quota_plan = QuotaAllocationPlan(
-                requested_total=query.requested_quota,
-                effective_target_total=0,
-                allocated_total=0,
-                unfulfilled_shortfall=query.requested_quota,
-                conservation_verified=True,
-                lines=(),
-            )
-            verdict = "OOD_REJECTED" if calibration.ood_rejected else "ALL_QUARANTINED"
+        # Pre-quota calibration roster: hydrology deviation scoping before any curtain is allocated.
+        hydrology_thresholds = HydrologyThresholds.from_policy_payload(policy_body)
+        roster = self.roster_service.checkout_roster(
+            query=query,
+            candidates=allowed_candidates,
+            config_hash=cfg_hash,
+            revision=int(active_policy["revision"]),
+            thresholds=hydrology_thresholds,
+        )
+
+        zero_plan = QuotaAllocationPlan(
+            requested_total=query.requested_quota,
+            effective_target_total=0,
+            allocated_total=0,
+            unfulfilled_shortfall=query.requested_quota,
+            conservation_verified=True,
+            lines=(),
+        )
+
+        if not allowed_candidates or roster.status == ROSTER_STATUS_EMPTY:
+            quota_plan = zero_plan
+            verdict = "ALL_QUARANTINED"
+        elif calibration.ood_rejected:
+            quota_plan = zero_plan
+            verdict = "OOD_REJECTED"
+        elif roster.status == ROSTER_STATUS_BATCH_WIDE_HOLD:
+            quota_plan = zero_plan
+            verdict = "BATCH_WIDE_HOLD"
         else:
-            quota_plan = self.quota_mixer.allocate_from_calibrated(
-                requested_total=query.requested_quota,
-                calibrated_candidates=calibration.candidates,
-            )
-            verdict = "DISPATCH_APPROVED"
+            # Isolated withdrawals only remove the deviating lots; the rest continue to quota allocation.
+            retained_id_set = set(roster.retained_ids)
+            calibrated_rows = [
+                row for row in calibration.candidates if row.curtain_id in retained_id_set
+            ]
+            if not calibrated_rows:
+                quota_plan = zero_plan
+                verdict = "ALL_QUARANTINED"
+            else:
+                quota_plan = self.quota_mixer.allocate_from_calibrated(
+                    requested_total=query.requested_quota,
+                    calibrated_candidates=calibrated_rows,
+                )
+                verdict = "DISPATCH_APPROVED"
 
         ledger_record = self.dispatch_log.record_dispatch(
             sea_area=query.sea_area_code,
@@ -147,8 +185,13 @@ class KelpSporePipeline:
             total_allocated=quota_plan.allocated_total,
             body={
                 "request_id": query.request_id,
+                "roster_id": roster.roster_id,
+                "roster_status": roster.status,
+                "roster_deviation_scope": roster.deviation_scope,
+                "roster_reason": roster.reason,
                 "allowed_ids": list(gate_report.allowed_ids),
                 "blocked_ids": [b.curtain_id for b in gate_report.blocked_verdicts],
+                "roster_withdrawn_ids": list(roster.withdrawn_ids),
                 "free_energy": round(calibration.free_energy, 6),
                 "allocated_total": quota_plan.allocated_total,
             },
@@ -162,9 +205,23 @@ class KelpSporePipeline:
             "normalized_query": query.to_dict(),
             "recall": recall_result.to_dict(),
             "quarantine": gate_report.to_dict(),
+            "calibration_roster": roster.to_dict(),
             "calibration": calibration.to_dict(),
             "quota_plan": quota_plan.to_dict(),
             "ledger_entry": ledger_record.to_dict(),
+        }
+
+    def list_calibration_rosters(
+        self,
+        status: str | None = None,
+        config_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Expose signed calibration rosters, including version-isolated ones, for audit inspection."""
+        rosters = self.roster_service.list_rosters(status=status, config_hash=config_hash)
+        return {
+            "active_config_hash": self.rule_hub.active_config_hash(),
+            "cache_stats": self.roster_service.cache_stats(),
+            "rosters": [roster.to_dict() for roster in rosters],
         }
 
     def screen_quarantine_payload(self, raw_payload: dict[str, Any]) -> dict[str, Any]:
